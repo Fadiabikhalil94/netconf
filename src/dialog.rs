@@ -11,6 +11,7 @@ use windows_sys::Win32::System::SystemServices::SS_NOPREFIX;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -318,6 +319,13 @@ impl Dialog {
         self.send(id, LB_SETITEMHEIGHT, 0, self.scale(height) as isize);
     }
 
+    /// Such a list reports TOGGLED when a row is clicked, or the space bar is
+    /// pressed on it.
+    pub fn toggle_list(&self, name: &str, id: u16, height: i32, at: [i32; 4]) {
+        self.list(name, id, height, at);
+        unsafe { SetWindowSubclass(self.item(id), Some(toggle_procedure), 1, 0) };
+    }
+
     pub fn fill(&self, id: u16, rows: impl IntoIterator<Item = String>, selected: usize) {
         self.send(id, WM_SETREDRAW, 0, 0);
         self.send(id, LB_RESETCONTENT, 0, 0);
@@ -402,6 +410,34 @@ impl Dialog {
 
     pub fn complain(&self, text: &str) {
         tell(self.window, "Please check this", text);
+    }
+}
+
+/// A code for `Form::command` that Windows itself doesn't use.
+pub const TOGGLED: u32 = 100;
+
+unsafe extern "system" fn toggle_procedure(
+    list: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    unsafe {
+        let result = DefSubclassProc(list, message, wparam, lparam);
+        let hit = match message {
+            WM_CHAR => wparam == usize::from(b' '),
+            // The upper half says whether the point is below the last row.
+            WM_LBUTTONUP => SendMessageW(list, LB_ITEMFROMPOINT, 0, lparam) >> 16 == 0,
+            _ => false,
+        };
+        if hit && SendMessageW(list, LB_GETCURSEL, 0, 0) >= 0 {
+            let id = GetDlgCtrlID(list) as usize & 0xffff;
+            let wparam = id | (TOGGLED as usize) << 16;
+            SendMessageW(GetParent(list), WM_COMMAND, wparam, list as LPARAM);
+        }
+        result
     }
 }
 

@@ -1,23 +1,27 @@
 //! Using several internet connections at once, through the proxy.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::process::Child;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Instant;
 
+use netconf::apps::{App, Finder, Running, load_rules, owner, save_rule};
 use netconf::proxy::{Line, Proxy};
-use netconf::system::{dial, load_line, route, save_line, used_ports};
+use netconf::system::{dial, load_line, route, save_line};
 use netconf::{Adapter, settings::is_on, winproxy};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{DT_NOPREFIX, DT_RIGHT, InvalidateRect};
 
-use crate::dialog::{CANCEL, Dialog, Form, OK, show, tell};
+use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::w;
+
+use crate::dialog::{CANCEL, Dialog, Form, OK, Row, TOGGLED, show, tell};
 use crate::look::{Painter, theme};
 
-/// The port that combines every connection. Each one's own port comes after it.
-const COMBINED: u16 = 1080;
+const PORT: u16 = 1080;
 
 #[derive(Default)]
 pub struct Connections {
@@ -26,6 +30,8 @@ pub struct Connections {
     proxy: RefCell<Option<Proxy>>,
     /// The process that cleans up if this one can't.
     guard: RefCell<Option<Child>>,
+    /// The apps with a connection of their own, and the id of that connection.
+    rules: RefCell<Vec<(App, String)>>,
 }
 
 impl Connections {
@@ -41,18 +47,10 @@ impl Connections {
             if !leads_out || lines.iter().any(|(l, _)| l.id == adapter.id) {
                 continue;
             }
-            let (port, enabled) = load_line(&adapter.id).unwrap_or_else(|| {
-                let used = used_ports();
-                let free = (COMBINED + 1..).find(|p| !used.contains(p)).unwrap_or(COMBINED + 1);
-                save_line(&adapter.id, free, false);
-                (free, false)
-            });
-            let line = Arc::new(Line::new(adapter.id.clone(), port, enabled));
-            if let Some(proxy) = self.proxy.borrow_mut().as_mut()
-                && proxy.add(line.clone()).is_err()
-            {
-                // Its port is taken. Starting the proxy again will say so.
-                continue;
+            let line =
+                Arc::new(Line::new(adapter.id.clone(), load_line(&adapter.id).unwrap_or(false)));
+            if let Some(proxy) = self.proxy.borrow().as_ref() {
+                proxy.add(line.clone());
             }
             lines.push((line, adapter.name.clone()));
         }
@@ -67,9 +65,12 @@ impl Connections {
 
     fn start(&self) -> Result<(), String> {
         let lines = self.lines.borrow().iter().map(|(l, _)| l.clone()).collect();
-        let proxy = Proxy::start(COMBINED, lines, dial).map_err(|e| e.to_string())?;
+        let proxy = Proxy::start(PORT, lines, dial, owner).map_err(|e| e.to_string())?;
+        for (app, line) in self.rules.borrow().iter() {
+            proxy.assign(&app.file, Some(line));
+        }
         // Only now, so that Windows never points at a proxy that isn't there.
-        let guard = winproxy::turn_on(COMBINED)
+        let guard = winproxy::turn_on(PORT)
             .map_err(|e| format!("Windows didn't accept the new proxy setting: {e}"))?;
         self.guard.replace(Some(guard));
         self.proxy.replace(Some(proxy));
@@ -97,6 +98,41 @@ impl Connections {
         })
     }
 
+    fn switch(&self, d: &Dialog) {
+        let result = if self.running() {
+            self.stop()
+        } else if !self.lines.borrow().iter().any(|(l, _)| l.enabled()) {
+            Err("Tick at least one connection for sharing first.".into())
+        } else {
+            self.start()
+        };
+        if let Err(text) = result {
+            d.complain(&text);
+        }
+    }
+
+    /// The connection that an app has for itself.
+    fn rule(&self, file: &str) -> Option<String> {
+        self.rules.borrow().iter().find(|(app, _)| app.file == file).map(|r| r.1.clone())
+    }
+
+    /// How many apps have this connection for themselves.
+    fn apps_of(&self, id: &str) -> usize {
+        self.rules.borrow().iter().filter(|r| r.1 == id).count()
+    }
+
+    fn assign(&self, app: &App, id: Option<&str>) {
+        let mut rules = self.rules.borrow_mut();
+        rules.retain(|(a, _)| a.file != app.file);
+        if let Some(id) = id {
+            rules.push((app.clone(), id.into()));
+        }
+        save_rule(app, id);
+        if let Some(proxy) = self.proxy.borrow().as_ref() {
+            proxy.assign(&app.file, id);
+        }
+    }
+
     /// The names of the ticked connections that work right now.
     fn working(&self) -> Vec<String> {
         let lines = self.lines.borrow();
@@ -110,11 +146,12 @@ impl Connections {
             tell(owner, "No connections found", "Turn on a network adapter first.");
             return;
         }
+        self.rules.replace(load_rules());
         // Everything is ticked at first. That's what most people come for.
         if !lines.iter().any(|(l, _)| l.enabled()) {
             for (line, _) in &lines {
                 line.enable(true);
-                save_line(&line.id, line.port, true);
+                save_line(&line.id, true);
             }
         }
         let speeds = lines.iter().map(|_| Speed::default()).collect();
@@ -158,13 +195,13 @@ struct ConnectionsForm<'a> {
 const STATE: u16 = 11;
 /// The main button, so that it stands out.
 const SWITCH: u16 = OK;
-const PORTS: u16 = 13;
+const CHOOSE: u16 = 13;
 /// The first check box. The others count up from here.
 const TICK: u16 = 30;
 
 // Sizes at 100% scaling.
 const WIDTH: i32 = 560;
-const TOP: i32 = 118;
+const TOP: i32 = 124;
 const ROW: i32 = 62;
 
 impl ConnectionsForm<'_> {
@@ -203,7 +240,7 @@ impl ConnectionsForm<'_> {
         };
         let on = d.checked(TICK + row as u16);
         line.enable(on);
-        save_line(&line.id, line.port, on);
+        save_line(&line.id, on);
         if let Some(proxy) = self.all.proxy.borrow().as_ref()
             && !on
         {
@@ -212,40 +249,30 @@ impl ConnectionsForm<'_> {
         self.refresh(d);
     }
 
-    fn switch(&self, d: &Dialog) {
-        let result = if self.all.running() {
-            self.all.stop()
-        } else if !self.lines.iter().any(|(l, _)| l.enabled()) {
-            Err("Tick at least one connection first.".into())
-        } else {
-            self.all.start()
-        };
-        if let Err(text) = result {
-            d.complain(&text);
-        }
-        self.refresh(d);
-    }
-
     /// What a line is doing, and how good that is.
     fn status(&self, line: &Line) -> (String, u32) {
         let theme = theme();
         let open = line.active.load(Relaxed);
-        if !line.enabled() {
-            ("Not used".into(), theme.dim)
-        } else if !line.ready() {
+        let apps = self.all.apps_of(&line.id);
+        let own =
+            if apps > 0 { format!(", {} of its own", counted(apps, "app")) } else { String::new() };
+        let (text, color) = if !line.connected() && (line.enabled() || apps > 0) {
             ("Not connected".into(), theme.warn)
-        } else if line.resting() {
-            ("No internet, so skipped for now".into(), theme.warn)
-        } else if !self.all.running() {
-            ("Ready".into(), theme.dim)
-        } else if open == 0 {
-            ("Ready, nothing to carry yet".into(), theme.good)
-        } else {
+        } else if open > 0 && self.all.running() {
             (
                 format!("In use, {open} open {}", if open == 1 { "link" } else { "links" }),
                 theme.good,
             )
-        }
+        } else if !line.enabled() {
+            (if apps > 0 { "Not shared" } else { "Not used" }.into(), theme.dim)
+        } else if line.resting() {
+            ("No internet, so skipped for now".into(), theme.warn)
+        } else if !self.all.running() {
+            ("Ready".into(), theme.dim)
+        } else {
+            ("Ready, nothing to carry yet".into(), theme.good)
+        };
+        (text + &own, color)
     }
 }
 
@@ -258,7 +285,8 @@ impl Form for ConnectionsForm<'_> {
         d.heading("Use several connections at once", 0, [20, 14, 520, 28]);
         d.hint(
             "Tick your connections and turn it on. Browsers and other apps that follow the Windows \
-             proxy setting then share them, with nothing to set up.",
+             proxy setting then share them, with nothing to set up. To give an app a connection of \
+             its own, press Choose apps.",
             [20, 48, 520, 62],
         );
         for (i, (line, name)) in self.lines.iter().enumerate() {
@@ -272,7 +300,7 @@ impl Form for ConnectionsForm<'_> {
             [20, y + 12, 520, 62],
         );
         d.heading("", STATE, [20, y + 74, 520, 28]);
-        d.button("&For one app only", PORTS, [20, y + 108, 150, 32]);
+        d.button("&Choose apps", CHOOSE, [20, y + 108, 150, 32]);
         d.button("", SWITCH, [284, y + 108, 124, 32]);
         d.button("Close", CANCEL, [416, y + 108, 124, 32]);
         self.refresh(d);
@@ -281,9 +309,22 @@ impl Form for ConnectionsForm<'_> {
 
     fn command(&self, d: &Dialog, id: u16, _code: u32) {
         match id {
-            SWITCH => self.switch(d),
-            PORTS => {
-                show(d.window, &PortsForm { lines: &self.lines });
+            SWITCH => {
+                self.all.switch(d);
+                self.refresh(d);
+            }
+            CHOOSE => {
+                let form = AppsForm {
+                    all: self.all,
+                    lines: &self.lines,
+                    finder: RefCell::default(),
+                    running: RefCell::default(),
+                    apps: RefCell::default(),
+                    line: Cell::new(0),
+                    ticks: Cell::new(0),
+                };
+                show(d.window, &form);
+                self.refresh(d);
             }
             CANCEL => d.close(false),
             TICK.. => self.toggle(d, usize::from(id - TICK)),
@@ -330,64 +371,215 @@ impl Form for ConnectionsForm<'_> {
     }
 }
 
-/// Explains how one app can have a connection for itself.
-struct PortsForm<'a> {
+/// Gives apps a connection of their own.
+struct AppsForm<'a> {
+    all: &'a Connections,
     lines: &'a [(Arc<Line>, String)],
+    finder: RefCell<Finder>,
+    running: RefCell<Running>,
+    /// Every app in the list: those that run, and those that have a rule.
+    apps: RefCell<Vec<App>>,
+    /// The connection that is picked on the left.
+    line: Cell<usize>,
+    ticks: Cell<u32>,
 }
 
-const PORTS_TOP: i32 = 142;
-const PORTS_ROW: i32 = 38;
+const LINES: u16 = 14;
+const APPS: u16 = 15;
 
-impl PortsForm<'_> {
-    fn bottom(&self) -> i32 {
-        PORTS_TOP + PORTS_ROW * (self.lines.len() as i32 + 1)
+impl AppsForm<'_> {
+    /// Looks for apps again. The list changes only when there is a reason to.
+    fn find(&self, d: &Dialog) {
+        let running = self.finder.borrow_mut().running(PORT);
+        let mut apps = running.apps.clone();
+        for (app, _) in self.all.rules.borrow().iter() {
+            if !apps.iter().any(|a| a.file == app.file) {
+                apps.push(app.clone());
+            }
+        }
+        apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.file.clone()));
+        self.running.replace(running);
+        if *self.apps.borrow() != apps {
+            let chosen =
+                d.selected(APPS).and_then(|i| Some(self.apps.borrow().get(i)?.file.clone()));
+            let place = chosen.and_then(|file| apps.iter().position(|a| a.file == file));
+            let top = d.send(APPS, LB_GETTOPINDEX, 0, 0);
+            self.apps.replace(apps);
+            let names: Vec<_> = self.apps.borrow().iter().map(|a| a.name.clone()).collect();
+            d.fill(APPS, names, place.unwrap_or(usize::MAX));
+            d.send(APPS, LB_SETTOPINDEX, top.max(0) as usize, 0);
+        }
+        d.redraw(APPS);
+    }
+
+    fn name(&self, id: &str) -> String {
+        let line = self.lines.iter().find(|(l, _)| l.id == id);
+        line.map_or("a connection that is off".into(), |l| l.1.clone())
+    }
+
+    fn update(&self, d: &Dialog) {
+        let running = self.all.running();
+        let name = self.lines.get(self.line.get()).map_or("", |l| &l.1);
+        let texts = [
+            (SWITCH, if running { "&Turn off" } else { "&Turn on" }.to_string()),
+            (HEAD, format!("2. Tick the apps that use only {name}")),
+            (STATE, if running { "On" } else { "Off, so nothing here is in use yet" }.to_string()),
+        ];
+        for (id, text) in texts {
+            if d.text(id) != text {
+                d.set_text(id, &text);
+            }
+        }
+        d.redraw(LINES);
+        d.redraw(APPS);
+    }
+
+    fn toggle(&self, d: &Dialog) {
+        let app = d.selected(APPS).and_then(|i| self.apps.borrow().get(i).cloned());
+        let (Some(app), Some((line, _))) = (app, self.lines.get(self.line.get())) else {
+            return;
+        };
+        let id = if self.all.rule(&app.file).as_deref() == Some(&line.id) {
+            None
+        } else {
+            Some(line.id.as_str())
+        };
+        self.all.assign(&app, id);
+        self.update(d);
+    }
+
+    /// What an app does right now, and how good that is.
+    fn status(&self, app: &App) -> (String, u32) {
+        let theme = theme();
+        let rule = self.all.rule(&app.file);
+        let running = self.running.borrow();
+        let proxy = self.all.proxy.borrow();
+        let runs = running.apps.iter().any(|a| a.file == app.file);
+        // Until it is turned on, every app connects on its own.
+        let direct = proxy.is_some() && running.direct.contains(&app.file);
+        let used = proxy.as_ref().and_then(|p| p.line_of(&app.file)).map(|id| self.name(&id));
+        let line = rule.as_ref().map(|id| self.lines.iter().find(|(l, _)| l.id == *id));
+        match (line, used) {
+            (Some(line), _) if !line.is_some_and(|l| l.0.connected()) => {
+                let name = self.name(&rule.unwrap_or_default());
+                (format!("No internet for it: {name} isn't connected"), theme.bad)
+            }
+            (Some(_), _) if !runs => ("Not running".into(), theme.dim),
+            (Some(Some((_, name))), _) if proxy.is_none() => {
+                (format!("Will use {name} when you turn it on"), theme.dim)
+            }
+            (Some(_), None) if direct => (
+                "Not following: it ignores the Windows proxy. Try restarting it".into(),
+                theme.warn,
+            ),
+            (Some(_), None) => ("Not seen yet. Use it for a moment".into(), theme.dim),
+            (Some(_), Some(name)) if direct => {
+                (format!("Using {name}, but some of its traffic goes around it"), theme.warn)
+            }
+            (Some(_), Some(name)) => (format!("Using {name}"), theme.good),
+            (None, Some(name)) => (format!("Shares the connections, last used {name}"), theme.dim),
+            (None, None) => ("No connection of its own".into(), theme.dim),
+        }
     }
 }
 
-impl Form for PortsForm<'_> {
+const HEAD: u16 = 16;
+
+impl Form for AppsForm<'_> {
     fn shape(&self) -> (&str, i32, i32) {
-        ("For one app only", 500, self.bottom() + 64)
+        ("Choose apps", 760, 560)
     }
 
     fn init(&self, d: &Dialog) {
-        d.heading("Give one app its own connection", 0, [20, 14, 460, 28]);
+        d.heading("Which app uses which connection?", 0, [20, 14, 720, 28]);
         d.hint(
-            "This is optional, and works only in apps that have a proxy setting of their own, such \
-             as many download apps. There, choose SOCKS5 or HTTP, enter 127.0.0.1 as the server, \
-             and one of these ports:",
-            [20, 48, 460, 84],
+            "Pick a connection, then tick the apps that should use only that one. All other apps \
+             share the ticked connections. An app that isn't in the list has to be open first.",
+            [20, 48, 720, 44],
         );
-        d.button("Close", CANCEL, [356, self.bottom() + 16, 124, 32]);
+        d.hint("1. Pick a connection", [20, 102, 220, 22]);
+        d.list("Connections", LINES, 54, [20, 128, 220, 300]);
+        d.add(w!("STATIC"), "", SS_NOPREFIX | SS_ENDELLIPSIS, HEAD, [256, 102, 484, 22]);
+        d.toggle_list("Apps", APPS, 54, [256, 128, 484, 300]);
+        d.hint(
+            "This works for browsers and other apps that follow the Windows proxy setting. Most \
+             games don't, and use the first adapter in the adapter order.",
+            [20, 440, 720, 44],
+        );
+        d.heading("", STATE, [20, 510, 450, 30]);
+        d.button("", SWITCH, [484, 508, 124, 32]);
+        d.button("Close", CANCEL, [616, 508, 124, 32]);
+        d.fill(LINES, self.lines.iter().map(|l| l.1.clone()), 0);
+        self.find(d);
+        self.update(d);
+        d.tick(1000);
     }
 
-    fn command(&self, d: &Dialog, id: u16, _code: u32) {
-        if id == CANCEL {
-            d.close(false);
-        }
-    }
-
-    fn paint(&self, _dialog: &Dialog, paint: &Painter) {
-        let theme = theme();
-        let s = |v| paint.scale(v);
-        let card = RECT { left: s(20), top: s(PORTS_TOP), right: s(480), bottom: s(self.bottom()) };
-        paint.round(&card, 8, theme.card, theme.border);
-        let rows = self.lines.iter().map(|(line, name)| {
-            let off = if line.enabled() { "" } else { " (not ticked)" };
-            (format!("{name}{off}"), line.port)
-        });
-        let rows = rows.chain([("All ticked connections, shared".into(), COMBINED)]);
-        for (i, (name, port)) in rows.enumerate() {
-            let top = s(PORTS_TOP + PORTS_ROW * i as i32);
-            let area = RECT { left: s(34), top, right: s(466), bottom: top + s(PORTS_ROW) };
-            if i > 0 {
-                let line =
-                    RECT { left: card.left + 1, right: card.right - 1, top, bottom: top + 1 };
-                paint.fill(&line, theme.border);
+    fn command(&self, d: &Dialog, id: u16, code: u32) {
+        match id {
+            LINES if code == LBN_SELCHANGE => {
+                self.line.set(d.selected(LINES).unwrap_or(0));
+                self.update(d);
             }
-            let left = RECT { right: s(380), ..area };
-            paint.line(&name, left, paint.fonts().normal, theme.text, DT_NOPREFIX);
-            paint.line(&port.to_string(), area, paint.fonts().strong, theme.text, DT_RIGHT);
+            APPS if code == TOGGLED => self.toggle(d),
+            SWITCH => {
+                self.all.switch(d);
+                self.update(d);
+            }
+            CANCEL => d.close(false),
+            _ => {}
         }
+    }
+
+    fn timer(&self, d: &Dialog) {
+        self.ticks.set(self.ticks.get() + 1);
+        if self.ticks.get().is_multiple_of(2) {
+            self.find(d);
+        }
+    }
+
+    fn row(&self, row: &Row) {
+        let theme = theme();
+        let paint = row.paint;
+        let s = |v| paint.scale(v);
+        let color = row.text_color();
+        let mut first = RECT { top: row.area.top + s(6), bottom: row.area.top + s(28), ..row.area };
+        first.right -= s(10);
+        let (name, text, tone);
+        if row.list == LINES {
+            let Some((line, title)) = self.lines.get(row.index) else {
+                return;
+            };
+            first.left += s(14);
+            let count = self.all.apps_of(&line.id);
+            let place = if line.connected() { "" } else { "Not connected, " };
+            (name, tone) = (title.clone(), if line.connected() { theme.dim } else { theme.warn });
+            text = format!("{place}{}", counted(count, "app"));
+        } else {
+            let apps = self.apps.borrow();
+            let Some(app) = apps.get(row.index) else {
+                return;
+            };
+            first.left += s(44);
+            let rule = self.all.rule(&app.file);
+            let line = self.lines.get(self.line.get());
+            let on = rule.is_some() && rule.as_ref() == line.map(|l| &l.0.id);
+            let middle = (row.area.top + row.area.bottom) / 2;
+            paint.check_box(row.area.left + s(22), middle, on, false);
+            name = app.name.clone();
+            (text, tone) = self.status(app);
+        }
+        let second = RECT { top: first.bottom - s(2), bottom: first.bottom + s(20), ..first };
+        paint.line(&name, first, paint.fonts().normal, color, DT_NOPREFIX);
+        paint.line(&text, second, paint.fonts().normal, tone, DT_NOPREFIX);
+    }
+}
+
+fn counted(count: usize, thing: &str) -> String {
+    match count {
+        0 => format!("no {thing}s"),
+        1 => format!("1 {thing}"),
+        _ => format!("{count} {thing}s"),
     }
 }
 

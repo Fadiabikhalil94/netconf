@@ -1,9 +1,10 @@
 //! A proxy on this PC that sends traffic out through chosen adapters.
 //!
-//! Each connection, called a line, has its own port. One more port combines
-//! them: it keeps each site on one line, so that sites don't see the address
-//! change, and gives new sites to the least busy line. Every port understands
-//! both SOCKS5 and HTTP proxy requests.
+//! Each internet connection is called a line. An app that was given a line of
+//! its own always uses that one. All others share the lines that are enabled:
+//! each site stays on one line, so that it doesn't see the address change, and
+//! new sites go to the least busy line. The port understands both SOCKS5 and
+//! HTTP proxy requests.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
@@ -23,7 +24,7 @@ pub struct Route {
 
 pub struct Line {
     pub id: String,
-    pub port: u16,
+    /// Whether apps without a line of their own may use it.
     enabled: AtomicBool,
     /// None while the adapter has no internet address.
     route: Mutex<Option<Route>>,
@@ -35,10 +36,9 @@ pub struct Line {
 }
 
 impl Line {
-    pub fn new(id: String, port: u16, enabled: bool) -> Line {
+    pub fn new(id: String, enabled: bool) -> Line {
         Line {
             id,
-            port,
             enabled: enabled.into(),
             route: Mutex::default(),
             resting: Mutex::default(),
@@ -61,8 +61,12 @@ impl Line {
         *lock(&self.route) = route;
     }
 
+    pub fn connected(&self) -> bool {
+        lock(&self.route).is_some()
+    }
+
     pub fn ready(&self) -> bool {
-        self.enabled() && lock(&self.route).is_some()
+        self.enabled() && self.connected()
     }
 
     /// True after another line reached a server that this one could not.
@@ -82,11 +86,15 @@ const REST: Duration = Duration::from_secs(30);
 /// open more are downloading, and gain from the other lines.
 const PER_SITE: u32 = 6;
 
-/// Where the settings script for Windows is, on the combined port.
+/// Where the settings script for Windows is, on the port of the proxy.
 pub const SCRIPT: &str = "/proxy.pac";
 
 /// Opens a connection to `SocketAddr` that leaves through `Route`.
 pub type Dial = fn(&Route, SocketAddr) -> io::Result<TcpStream>;
+
+/// Names the app that connected from the first port to the second one, by its
+/// file, in lower case.
+pub type Owner = fn(u16, u16) -> Option<String>;
 
 /// More than any sensible use, and few enough not to exhaust the PC.
 const MAX_CONNECTIONS: usize = 1024;
@@ -94,6 +102,9 @@ const MAX_CONNECTIONS: usize = 1024;
 struct Open {
     number: usize,
     line: usize,
+    app: Option<String>,
+    /// Set when the app has this line for itself.
+    own: bool,
     client: Arc<TcpStream>,
     server: Arc<TcpStream>,
 }
@@ -102,6 +113,11 @@ struct Shared {
     /// Lines are only ever added, so a position keeps its meaning.
     lines: Mutex<Vec<Arc<Line>>>,
     dial: Dial,
+    owner: Owner,
+    /// Which line, by its id, belongs to an app.
+    rules: Mutex<HashMap<String, String>>,
+    /// The line that each app used last.
+    seen: Mutex<HashMap<String, usize>>,
     stopped: AtomicBool,
     turn: AtomicUsize,
     clients: AtomicUsize,
@@ -109,7 +125,7 @@ struct Shared {
     sites: Mutex<HashMap<String, Site>>,
 }
 
-/// What the combined port remembers about a site.
+/// What is remembered about a site.
 #[derive(Default)]
 struct Site {
     /// The line it stays on.
@@ -141,62 +157,61 @@ impl Drop for Use<'_> {
 /// Runs until it is dropped.
 pub struct Proxy {
     shared: Arc<Shared>,
-    ports: Vec<SocketAddr>,
+    address: SocketAddr,
 }
 
 impl Proxy {
-    /// Listens on `combined` and on the port of each line, on this PC only.
-    pub fn start(combined: u16, lines: Vec<Arc<Line>>, dial: Dial) -> io::Result<Proxy> {
-        // Take every port before serving any, so a failure leaves nothing running.
-        let mut listeners = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            listeners.push((Some(i), listen(line.port)?));
-        }
-        listeners.push((None, listen(combined)?));
+    /// Listens on this PC only.
+    pub fn start(port: u16, lines: Vec<Arc<Line>>, dial: Dial, owner: Owner) -> io::Result<Proxy> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .map_err(|e| io::Error::new(e.kind(), format!("Port {port} is not free: {e}")))?;
+        let address = listener.local_addr()?;
         let shared = Arc::new(Shared {
             lines: Mutex::new(lines),
             dial,
+            owner,
+            rules: Mutex::default(),
+            seen: Mutex::default(),
             stopped: AtomicBool::new(false),
             turn: AtomicUsize::new(0),
             clients: AtomicUsize::new(0),
             open: Mutex::default(),
             sites: Mutex::default(),
         });
-        let mut proxy = Proxy { shared, ports: vec![] };
-        for (line, listener) in listeners {
-            proxy.serve(listener, line)?;
-        }
-        Ok(proxy)
+        let worker = shared.clone();
+        spawn(move || accept(&worker, &listener))?;
+        Ok(Proxy { shared, address })
     }
 
     /// Adds a line while running, for an adapter that was just plugged in.
-    pub fn add(&mut self, line: Arc<Line>) -> io::Result<()> {
-        let listener = listen(line.port)?;
-        let mut lines = lock(&self.shared.lines);
-        lines.push(line);
-        let number = lines.len() - 1;
-        drop(lines);
-        self.serve(listener, Some(number))
+    pub fn add(&self, line: Arc<Line>) {
+        lock(&self.shared.lines).push(line);
     }
 
-    fn serve(&mut self, listener: TcpListener, line: Option<usize>) -> io::Result<()> {
-        self.ports.push(listener.local_addr()?);
-        let shared = self.shared.clone();
-        spawn(move || accept(&shared, &listener, line))?;
-        Ok(())
+    /// Gives an app a line of its own, or lets it share again.
+    pub fn assign(&self, app: &str, line: Option<&str>) {
+        let mut rules = lock(&self.shared.rules);
+        match line {
+            Some(line) => _ = rules.insert(app.into(), line.into()),
+            None => _ = rules.remove(app),
+        }
+        drop(rules);
+        lock(&self.shared.seen).remove(app);
+        // It connects again by itself, and then the new way.
+        self.shared.close(|open| open.app.as_deref() == Some(app));
     }
 
-    /// Ends the traffic on a line. Turning a line off should do this too,
-    /// because its traffic may cost money.
+    /// The id of the line that an app used last.
+    pub fn line_of(&self, app: &str) -> Option<String> {
+        let line = *lock(&self.shared.seen).get(app)?;
+        Some(self.shared.line(line).id.clone())
+    }
+
+    /// Ends the shared traffic on a line. Turning a line off should do this
+    /// too, because its traffic may cost money.
     pub fn cut(&self, line: &Arc<Line>) {
         let number = lock(&self.shared.lines).iter().position(|l| Arc::ptr_eq(l, line));
-        self.shared.close(|open| Some(open.line) == number);
-    }
-
-    /// The combined port comes after the lines given at the start.
-    #[cfg(test)]
-    fn ports(&self) -> &[SocketAddr] {
-        &self.ports
+        self.shared.close(|open| Some(open.line) == number && !open.own);
     }
 }
 
@@ -204,16 +219,9 @@ impl Drop for Proxy {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Relaxed);
         self.shared.close(|_| true);
-        // Wake each listener so that it sees the flag and lets go of its port.
-        for port in &self.ports {
-            _ = TcpStream::connect_timeout(port, Duration::from_millis(200));
-        }
+        // Wake the listener so that it sees the flag and lets go of its port.
+        _ = TcpStream::connect_timeout(&self.address, Duration::from_millis(200));
     }
-}
-
-fn listen(port: u16) -> io::Result<TcpListener> {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port))
-        .map_err(|e| io::Error::new(e.kind(), format!("Port {port} is not free: {e}")))
 }
 
 impl Shared {
@@ -229,12 +237,13 @@ impl Shared {
     }
 
     /// The lines to try, best first.
-    fn candidates(&self, fixed: Option<usize>) -> Vec<usize> {
-        if let Some(line) = fixed {
-            // Never fall back to another line, which could cost money.
-            return if self.line(line).ready() { vec![line] } else { vec![] };
-        }
+    fn candidates(&self, own: Option<&str>) -> Vec<usize> {
         let lines = lock(&self.lines);
+        if let Some(id) = own {
+            // Never fall back to another line, which could cost money.
+            let place = lines.iter().position(|l| l.id == id && l.connected());
+            return place.into_iter().collect();
+        }
         let count = lines.len().max(1);
         let turn = self.turn.fetch_add(1, Relaxed) % count;
         let mut ready: Vec<_> = (0..lines.len()).filter(|&i| lines[i].ready()).collect();
@@ -265,11 +274,11 @@ impl Shared {
         Some(name.into())
     }
 
-    fn connect(&self, fixed: Option<usize>, host: &Host) -> io::Result<(Use<'_>, TcpStream)> {
+    fn connect(&self, own: Option<&str>, host: &Host) -> io::Result<(Use<'_>, TcpStream)> {
         let addresses = host.resolve()?;
-        let mut order = self.candidates(fixed);
+        let mut order = self.candidates(own);
         let mut site = match host {
-            Host::Name(name, _) if fixed.is_none() => self.settle(&site_of(name), &mut order),
+            Host::Name(name, _) if own.is_none() => self.settle(&site_of(name), &mut order),
             _ => None,
         };
         // On the last line there is nothing to hurry for.
@@ -334,7 +343,7 @@ fn script(port: u16) -> String {
     )
 }
 
-fn accept(shared: &Arc<Shared>, listener: &TcpListener, line: Option<usize>) {
+fn accept(shared: &Arc<Shared>, listener: &TcpListener) {
     loop {
         let client = listener.accept();
         if shared.stopped.load(Relaxed) {
@@ -351,7 +360,7 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener, line: Option<usize>) {
         }
         let worker = shared.clone();
         let started = spawn(move || {
-            _ = serve(&worker, client, line);
+            _ = serve(&worker, client);
             worker.clients.fetch_sub(1, Relaxed);
         });
         if started.is_err() {
@@ -360,7 +369,7 @@ fn accept(shared: &Arc<Shared>, listener: &TcpListener, line: Option<usize>) {
     }
 }
 
-fn serve(shared: &Arc<Shared>, client: TcpStream, line: Option<usize>) -> io::Result<()> {
+fn serve(shared: &Arc<Shared>, client: TcpStream) -> io::Result<()> {
     client.set_nodelay(true)?;
     // Only for the request. An open connection may stay silent for hours.
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -369,7 +378,10 @@ fn serve(shared: &Arc<Shared>, client: TcpStream, line: Option<usize>) -> io::Re
     let request =
         if first[0] == 5 { socks_request(&client)? } else { http_request(&client, first[0])? };
 
-    let (used, server) = match shared.connect(line, &request.host) {
+    let app = (shared.owner)(client.peer_addr()?.port(), client.local_addr()?.port());
+    let rule = || app.as_ref().and_then(|app| lock(&shared.rules).get(app).cloned());
+    let own = rule();
+    let (used, server) = match shared.connect(own.as_deref(), &request.host) {
         Ok(connected) => connected,
         Err(error) => {
             (&client).write_all(match request.kind {
@@ -393,9 +405,20 @@ fn serve(shared: &Arc<Shared>, client: TcpStream, line: Option<usize>) -> io::Re
     let details = &used.details;
     details.sent.fetch_add(request.forward.len() as u64, Relaxed);
     let line = used.line;
-    lock(&shared.open).push(Open { number, line, client: client.clone(), server: server.clone() });
-    // The line or the proxy may have been turned off while this one connected.
-    if !details.enabled() || shared.stopped.load(Relaxed) {
+    if let Some(app) = &app {
+        lock(&shared.seen).insert(app.clone(), line);
+    }
+    lock(&shared.open).push(Open {
+        number,
+        line,
+        app: app.clone(),
+        own: own.is_some(),
+        client: client.clone(),
+        server: server.clone(),
+    });
+    // The person may have changed something while this one connected.
+    let unwanted = own.is_none() && !details.enabled();
+    if unwanted || rule() != own || shared.stopped.load(Relaxed) {
         shared.close(|o| o.number == number);
     }
 
@@ -640,15 +663,15 @@ mod tests {
 
     fn proxy(indexes: &[u32]) -> Proxy {
         let lines = indexes.iter().map(|&index| {
-            let line = Line::new(index.to_string(), 0, true);
+            let line = Line::new(index.to_string(), true);
             line.set_route(Some(Route { index, v4: Some(Ipv4Addr::LOCALHOST), v6: None }));
             Arc::new(line)
         });
-        Proxy::start(0, lines.collect(), dial).unwrap()
+        Proxy::start(0, lines.collect(), dial, |_, _| Some("app.exe".into())).unwrap()
     }
 
-    fn socks(port: SocketAddr, to: SocketAddr) -> (TcpStream, u8) {
-        let mut stream = TcpStream::connect(port).unwrap();
+    fn socks(proxy: &Proxy, to: SocketAddr) -> (TcpStream, u8) {
+        let mut stream = TcpStream::connect(proxy.address).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream.write_all(&[5, 1, 0, 5, 1, 0, 1, 127, 0, 0, 1]).unwrap();
         stream.write_all(&to.port().to_be_bytes()).unwrap();
@@ -664,22 +687,46 @@ mod tests {
     }
 
     #[test]
-    fn each_port_uses_its_own_line() {
-        let (server, proxy) = (echo_server(), proxy(&[1, 2]));
-        for (i, port) in proxy.ports()[..2].iter().enumerate() {
-            let (mut stream, status) = socks(*port, server);
-            assert_eq!((status, line_of(&mut stream)), (0, i as u8 + 1));
-            stream.write_all(b"hello").unwrap();
-            let mut back = [0; 5];
-            stream.read_exact(&mut back).unwrap();
-            assert_eq!(&back, b"hello");
-        }
+    fn data_passes_both_ways() {
+        let (server, proxy) = (echo_server(), proxy(&[1]));
+        let (mut stream, status) = socks(&proxy, server);
+        assert_eq!((status, line_of(&mut stream)), (0, 1));
+        stream.write_all(b"hello").unwrap();
+        let mut back = [0; 5];
+        stream.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"hello");
     }
 
     #[test]
-    fn the_combined_port_spreads_connections() {
+    fn an_app_keeps_to_its_own_line() {
         let (server, proxy) = (echo_server(), proxy(&[1, 2, 3]));
-        let mut open: Vec<_> = (0..6).map(|_| socks(proxy.ports()[3], server).0).collect();
+        proxy.assign("app.exe", Some("2"));
+        // Sharing is a separate choice.
+        proxy.shared.line(1).enable(false);
+        let mut open: Vec<_> = (0..4).map(|_| socks(&proxy, server).0).collect();
+        assert!(open.iter_mut().all(|s| line_of(s) == 2));
+        assert_eq!(proxy.line_of("app.exe").as_deref(), Some("2"));
+        proxy.cut(&proxy.shared.line(1));
+        open[0].write_all(b"x").unwrap();
+        assert_eq!(open[0].read(&mut [0]).unwrap(), 1);
+
+        // A new choice ends what is open, and counts from then on.
+        proxy.assign("app.exe", Some("3"));
+        assert!(!matches!(open[0].read(&mut [0]), Ok(1..)));
+        assert_eq!(proxy.line_of("app.exe"), None);
+        assert_eq!(line_of(&mut socks(&proxy, server).0), 3);
+
+        // It never moves to another line, not even when its own is gone.
+        proxy.shared.line(2).set_route(None);
+        assert_eq!(socks(&proxy, server).1, 4);
+        proxy.assign("app.exe", None);
+        assert_eq!(line_of(&mut socks(&proxy, server).0), 1);
+    }
+
+    #[test]
+    fn connections_are_spread() {
+        let (server, proxy) = (echo_server(), proxy(&[1, 2, 3]));
+        let mut open: Vec<_> = (0..6).map(|_| socks(&proxy, server).0).collect();
         let mut used: Vec<_> = open.iter_mut().map(line_of).collect();
         used.sort();
         assert_eq!(used, [1, 1, 2, 2, 3, 3]);
@@ -689,7 +736,7 @@ mod tests {
     fn a_site_stays_on_one_line_until_it_is_busy() {
         let (server, proxy) = (echo_server(), proxy(&[1, 2]));
         let connect = || {
-            let mut stream = TcpStream::connect(proxy.ports()[2]).unwrap();
+            let mut stream = TcpStream::connect(proxy.address).unwrap();
             write!(stream, "CONNECT localhost:{} HTTP/1.1\r\n\r\n", server.port()).unwrap();
             let mut reply = [0; 39];
             stream.read_exact(&mut reply).unwrap();
@@ -712,7 +759,7 @@ mod tests {
     fn a_line_without_internet_rests() {
         let (server, proxy) = (echo_server(), proxy(&[9, 2]));
         for _ in 0..3 {
-            socks(proxy.ports()[2], server);
+            socks(&proxy, server);
         }
         assert!(proxy.shared.line(0).resting());
         assert!(!proxy.shared.line(1).resting());
@@ -729,49 +776,52 @@ mod tests {
     #[test]
     fn windows_gets_its_script() {
         let proxy = proxy(&[1]);
-        let mut stream = TcpStream::connect(proxy.ports()[1]).unwrap();
+        let mut stream = TcpStream::connect(proxy.address).unwrap();
         write!(stream, "GET /proxy.pac?1 HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         let mut reply = String::new();
         stream.read_to_string(&mut reply).unwrap();
         assert!(reply.contains("FindProxyForURL"));
-        assert!(reply.contains(&format!("127.0.0.1:{};", proxy.ports()[1].port())));
+        assert!(reply.contains(&format!("127.0.0.1:{};", proxy.address.port())));
     }
 
     #[test]
-    fn a_failing_line_is_skipped_only_when_combined() {
+    fn a_failing_line_is_skipped_only_when_shared() {
         let (server, proxy) = (echo_server(), proxy(&[9, 2]));
-        let (mut stream, status) = socks(proxy.ports()[2], server);
+        let (mut stream, status) = socks(&proxy, server);
         assert_eq!((status, line_of(&mut stream)), (0, 2));
-        assert_eq!(socks(proxy.ports()[0], server).1, 4);
+        proxy.assign("app.exe", Some("9"));
+        assert_eq!(socks(&proxy, server).1, 4);
     }
 
     #[test]
     fn turning_a_line_off_ends_its_traffic() {
         let (server, proxy) = (echo_server(), proxy(&[1, 2]));
-        let (mut stream, _) = socks(proxy.ports()[0], server);
-        line_of(&mut stream);
-        proxy.shared.line(0).enable(false);
-        proxy.cut(&proxy.shared.line(0));
+        let (mut stream, _) = socks(&proxy, server);
+        let first = proxy.shared.line(line_of(&mut stream) as usize - 1);
+        first.enable(false);
+        proxy.cut(&first);
         assert!(!matches!(stream.read(&mut [0]), Ok(1..)));
-        assert_eq!(socks(proxy.ports()[0], server).1, 4);
-        let (mut stream, _) = socks(proxy.ports()[2], server);
-        assert_eq!(line_of(&mut stream), 2);
+        for _ in 0..3 {
+            let (mut stream, _) = socks(&proxy, server);
+            assert_ne!(line_of(&mut stream).to_string(), first.id);
+        }
     }
 
     #[test]
     fn a_line_can_join_later() {
-        let (server, mut proxy) = (echo_server(), proxy(&[1]));
-        let line = Line::new("2".into(), 0, true);
+        let (server, proxy) = (echo_server(), proxy(&[1]));
+        let line = Line::new("2".into(), true);
         line.set_route(Some(Route { index: 2, v4: Some(Ipv4Addr::LOCALHOST), v6: None }));
-        proxy.add(Arc::new(line)).unwrap();
-        let (mut stream, _) = socks(proxy.ports()[2], server);
+        proxy.add(Arc::new(line));
+        proxy.shared.line(0).enable(false);
+        let (mut stream, _) = socks(&proxy, server);
         assert_eq!(line_of(&mut stream), 2);
     }
 
     #[test]
     fn stopping_frees_the_port() {
         let proxy = proxy(&[1]);
-        let port = proxy.ports()[0];
+        let port = proxy.address;
         drop(proxy);
         thread::sleep(Duration::from_millis(100));
         assert!(TcpListener::bind(port).is_ok());
@@ -780,7 +830,7 @@ mod tests {
     #[test]
     fn http_connect() {
         let (server, proxy) = (echo_server(), proxy(&[1]));
-        let mut stream = TcpStream::connect(proxy.ports()[0]).unwrap();
+        let mut stream = TcpStream::connect(proxy.address).unwrap();
         write!(stream, "CONNECT {server} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
         let mut reply = [0; 40];
         stream.read_exact(&mut reply).unwrap();

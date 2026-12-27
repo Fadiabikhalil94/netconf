@@ -9,6 +9,8 @@ pub use model::*;
 #[cfg(windows)]
 mod adapters;
 #[cfg(windows)]
+pub mod apps;
+#[cfg(windows)]
 pub mod system;
 #[cfg(windows)]
 pub mod winproxy;

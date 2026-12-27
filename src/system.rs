@@ -164,7 +164,7 @@ fn driver_settings(id: &str) -> Vec<DriverSetting> {
 }
 
 /// The names of the keys, or of the values, below `path`.
-fn names(key: HKEY, path: &str, keys: bool) -> Vec<String> {
+pub(crate) fn names(key: HKEY, path: &str, keys: bool) -> Vec<String> {
     let mut found = Vec::new();
     unsafe {
         let mut opened = null_mut();
@@ -505,25 +505,20 @@ fn raw_address(address: SocketAddr) -> (SOCKADDR_IN6, i32) {
     }
 }
 
-/// Where the app keeps the port of each connection, for this person only.
+/// Where the app keeps which connections are shared, for this person only.
 const STORE: &str = r"Software\Netconf\Connections";
+/// Set in the stored number when a connection is shared.
+const SHARED: u32 = 0x10000;
 
-/// The port of a connection, and whether it is in use.
-pub fn load_line(id: &str) -> Option<(u16, bool)> {
-    let value = reg_u32(HKEY_CURRENT_USER, STORE, id)?;
-    Some((value as u16, value & 0x10000 != 0))
+/// Whether a connection is shared, or None if that was never chosen.
+pub fn load_line(id: &str) -> Option<bool> {
+    Some(reg_u32(HKEY_CURRENT_USER, STORE, id)? & SHARED != 0)
 }
 
-pub fn save_line(id: &str, port: u16, enabled: bool) {
-    let value = u32::from(port) | u32::from(enabled) << 16;
+pub fn save_line(id: &str, shared: bool) {
+    let value = if shared { SHARED } else { 0 };
     let (path, name) = (to_wide(STORE), to_wide(id));
     let data = (&raw const value).cast();
     // Losing this only means choosing again next time.
     unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, path.as_ptr(), name.as_ptr(), REG_DWORD, data, 4) };
-}
-
-/// Every port already given to a connection.
-pub fn used_ports() -> Vec<u16> {
-    let ids = names(HKEY_CURRENT_USER, STORE, false);
-    ids.iter().filter_map(|id| Some(load_line(id)?.0)).collect()
 }

@@ -313,6 +313,17 @@ impl Painter {
         });
     }
 
+    /// The square of a check box, around its center.
+    pub fn check_box(&self, x: i32, y: i32, on: bool, hot: bool) {
+        let (theme, r) = (theme(), self.scale(9));
+        let area = RECT { left: x - r, top: y - r, right: x + r, bottom: y + r };
+        let border = if on || hot { theme.accent } else { theme.dim };
+        self.round(&area, 4, if on { theme.accent } else { theme.card }, border);
+        if on {
+            self.tick(x, y, theme.on_accent);
+        }
+    }
+
     pub fn tick(&self, x: i32, y: i32, color: Color) {
         let s = |v| self.scale(v);
         self.smooth(|graphics| unsafe {
@@ -411,12 +422,7 @@ pub fn draw_button(draw: &NMCUSTOMDRAW, around: Color, primary: bool, dpi: u32) 
         let edge = if on || focus || is(CDIS_HOT) { theme.accent } else { theme.dim };
         let inside = if on { theme.accent } else { theme.card };
         if kind == BS_AUTOCHECKBOX {
-            let r = s(9);
-            let square = RECT { left: x - r, top: y - r, right: x + r, bottom: y + r };
-            paint.round(&square, 4, inside, edge);
-            if on {
-                paint.tick(x, y, theme.on_accent);
-            }
+            paint.check_box(x, y, on, focus || is(CDIS_HOT));
         } else {
             paint.dot(x, y, 8, edge);
             paint.dot(x, y, 7, inside);

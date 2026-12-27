@@ -20,7 +20,7 @@ Get `netconf.exe` from the [latest release](https://github.com/Fadiabikhalil94/n
 | Gaming check | Rates each driver feature that delays packets, and whether a cable comes before Wi-Fi, as good or to improve. Applying fixes the rest and measures ping before and after |
 | Reset | Automatic IP, DNS and adapter order, normal MTU, built-in MAC address and the driver's default settings |
 | Adapter order | Which adapter Windows uses first |
-| Use several connections | Shares web traffic over all the connections you tick |
+| Use several connections | Shares web traffic over all the connections you tick, or gives an app a connection of its own |
 
 Looking needs no administrator rights. For each change Windows asks for them, and a window then shows every step. A change is undone after 20 seconds unless you choose to keep it, so a mistake can't leave you without a connection. Turning an adapter on and restarting one are the exceptions, because there is nothing to undo.
 
@@ -31,7 +31,6 @@ Because the app can run as administrator, keep it in a folder of its own rather 
 These parts have only run in an emulator or in automated tests so far, so try them when a short loss of connection does no harm:
 
 - Undoing a change on a real adapter
-- Sharing two or more real connections at once
 - Setting the Windows proxy on a real PC, and putting the old setting back
 - Whether every changed setting survives a restart of the PC
 
@@ -46,9 +45,15 @@ Open **Use several connections**, tick the ones to use and press **Turn on**. Th
 
 Your own Windows proxy settings come back when you turn it off, close the app, or sign out. After a crash a second small process puts them back, and after a power cut Windows does so when you sign in. Until then apps connect directly, because the setting allows that when the proxy doesn't answer.
 
-**For one app only** shows a port for each connection, for apps with a proxy setting of their own. That traffic never moves to another connection.
+### Giving an app its own connection
 
-It carries TCP only. The ports are kept in the registry under `HKEY_CURRENT_USER\Software\Netconf`.
+Press **Choose apps**, pick a connection, and tick the apps that should use only that one. Everything else keeps sharing. The choices are remembered. Next to each app you see whether it really uses its connection:
+
+- This works for browsers and other apps that follow the Windows proxy setting. Most games don't, and neither does voice chat. The app says so when a chosen app goes around it.
+- A chosen app never moves to another connection. When its own one is down, the app has no internet until you untick it.
+- An app that ignores the Windows setting but has a proxy setting of its own works too. Enter `127.0.0.1` and port 1080 there, as SOCKS5 or HTTP.
+
+It carries TCP only. The choices are kept in the registry under `HKEY_CURRENT_USER\Software\Netconf`.
 
 ## Build on Windows
 
@@ -66,6 +71,7 @@ The app is `target\release\netconf.exe`. `cargo run --example list` prints every
 | `src/settings.rs` | Settings, changes to them, and the steps that carry a change out |
 | `src/adapters.rs` | Lists the adapters |
 | `src/system.rs` | Reads settings and carries out the steps |
+| `src/apps.rs` | Finds out which app a connection belongs to |
 | `src/proxy.rs` | The proxy behind Use several connections |
 | `src/winproxy.rs` | Points Windows at that proxy, and puts the old settings back |
 | `src/window.rs`, `src/forms.rs`, `src/connections.rs`, `src/dialog.rs` | The window and its dialogs |
