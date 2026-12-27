@@ -11,12 +11,14 @@ mod forms;
 #[cfg(windows)]
 mod helper;
 #[cfg(windows)]
+mod installer;
+#[cfg(windows)]
 mod look;
 #[cfg(windows)]
 mod window;
 
 #[cfg(windows)]
-use netconf::winproxy;
+use netconf::{setup, winproxy};
 
 fn main() {
     #[cfg(windows)]
@@ -38,7 +40,19 @@ fn main() {
             Some((first, rest)) if first == helper::FLAG => {
                 std::process::exit(helper::run(rest) as i32);
             }
-            _ => window::run(),
+            Some((first, rest)) if first == setup::INSTALL_FLAG => {
+                std::process::exit(installer::install(rest) as i32);
+            }
+            Some((first, _)) if first == setup::REMOVE_FLAG => {
+                std::process::exit(installer::remove() as i32);
+            }
+            Some((first, _)) if first == setup::UNINSTALL_FLAG => installer::uninstall(),
+            Some((first, _)) if first == setup::WELCOME_FLAG => window::run(true),
+            _ => {
+                if !installer::offer_update() {
+                    window::run(false);
+                }
+            }
         }
     }
 }

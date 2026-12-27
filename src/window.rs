@@ -7,7 +7,7 @@ use std::ptr::{null, null_mut};
 
 use netconf::settings::{Check, Command, Target, change, check_gaming, describe, is_on};
 use netconf::system::read_settings;
-use netconf::{Adapter, State, Watcher, adapters, format_speed, to_wide, winproxy};
+use netconf::{Adapter, State, Watcher, adapters, format_speed, setup, to_wide, winproxy};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::*;
@@ -28,6 +28,7 @@ use crate::connections::Connections;
 use crate::dialog::{Row, ask, draw_row, tell};
 use crate::forms::{ask_advanced, ask_gaming, ask_ip, ask_order};
 use crate::helper::{self, FAILED, KEPT, REFUSED, UNCHANGED, UNDONE};
+use crate::installer;
 use crate::look::*;
 
 pub const CLASS: PCWSTR = w!("NetconfWindow");
@@ -43,6 +44,7 @@ const ID_RESET: usize = 15;
 const ID_COPY: usize = 16;
 const ID_ORDER: usize = 20;
 const ID_CONNECTIONS: usize = 21;
+const ID_INSTALL: usize = 22;
 const TIMER_REFRESH: usize = 1;
 const TIMER_BUSY: usize = 2;
 const TIMER_NOTICE: usize = 3;
@@ -52,6 +54,8 @@ const WM_HELPER_STARTED: u32 = WM_APP + 1;
 const WM_HELPER_DONE: u32 = WM_APP + 2;
 /// In place of an exit code, when the copy could not start.
 const NO_START: u32 = 100;
+/// Closes the app without a question, because it is being updated or removed.
+pub const WM_LEAVE: u32 = WM_APP + 3;
 
 /// These act on the selected adapter.
 const ACTIONS: [(usize, PCWSTR); 7] = [
@@ -63,8 +67,12 @@ const ACTIONS: [(usize, PCWSTR); 7] = [
     (ID_RESET, w!("R&eset")),
     (ID_COPY, w!("&Copy details")),
 ];
-const GENERAL: [(usize, PCWSTR); 2] =
-    [(ID_ORDER, w!("Adapter &order")), (ID_CONNECTIONS, w!("Use se&veral connections"))];
+/// The last one is only there while this copy can be installed.
+const GENERAL: [(usize, PCWSTR); 3] = [
+    (ID_ORDER, w!("Adapter &order")),
+    (ID_CONNECTIONS, w!("Use se&veral connections")),
+    (ID_INSTALL, w!("I&nstall this app")),
+];
 
 // Sizes at 100% scaling.
 const SIDE: i32 = 272;
@@ -95,7 +103,12 @@ struct App {
     /// Holds the cards, and scrolls when they don't fit.
     pane: HWND,
     actions: [HWND; 7],
-    general: [HWND; 2],
+    general: [HWND; 3],
+    installable: Cell<bool>,
+    /// The running command is the installation.
+    installing: Cell<bool>,
+    /// The app goes on in the installed copy once this window is gone.
+    moving: Cell<bool>,
     adapters: RefCell<Vec<Adapter>>,
     selected: RefCell<String>,
     checks: RefCell<Vec<Check>>,
@@ -112,7 +125,8 @@ thread_local! {
     static APP: OnceCell<App> = const { OnceCell::new() };
 }
 
-pub fn run() {
+/// `welcome` says that the app was just installed.
+pub fn run(welcome: bool) {
     unsafe {
         // A second copy could not share the connections, so show the first one.
         let first = FindWindowW(CLASS, null());
@@ -176,7 +190,14 @@ pub fn run() {
             app.reload(true);
         });
         ShowWindow(window, SW_SHOWDEFAULT);
-        with_app(|app| SetFocus(app.list));
+        with_app(|app| {
+            SetFocus(app.list);
+            if welcome {
+                let text = "Installed. Netconf is in the Start menu now, so you can delete the \
+                            file you downloaded.";
+                app.notify(Notice::Good, text);
+            }
+        });
 
         let watcher = Watcher::new(network_changed, window);
         let mut message = zeroed();
@@ -189,6 +210,9 @@ pub fn run() {
             }
         }
         drop(watcher);
+        if with_app(|app| app.moving.get()).unwrap_or(false) {
+            installer::open_installed();
+        }
     }
 }
 
@@ -271,6 +295,7 @@ unsafe extern "system" fn window_proc(
                         app.update_buttons();
                     });
                 }
+                ID_INSTALL => _ = with_app(App::install),
                 id @ ID_IP..=ID_RESET => _ = with_app(|app| app.act(id)),
                 _ => {}
             },
@@ -287,8 +312,14 @@ unsafe extern "system" fn window_proc(
                 }
             },
             WM_HELPER_STARTED => {
-                let text = "Applying the change. Its window shows each step.";
-                with_app(|app| app.notify(Notice::Busy, text));
+                with_app(|app| {
+                    let text = if app.installing.get() {
+                        "Installing\u{2026}"
+                    } else {
+                        "Applying the change. Its window shows each step."
+                    };
+                    app.notify(Notice::Busy, text);
+                });
             }
             WM_HELPER_DONE => _ = with_app(|app| app.helper_done(wparam as u32, lparam as i32)),
             WM_CLOSE => {
@@ -302,6 +333,10 @@ unsafe extern "system" fn window_proc(
                     }
                     DestroyWindow(window);
                 }
+            }
+            WM_LEAVE => {
+                with_app(|app| app.connections.stop());
+                DestroyWindow(window);
             }
             // Windows is about to shut down or sign out.
             WM_ENDSESSION if wparam != 0 => _ = with_app(|app| app.connections.stop()),
@@ -393,6 +428,9 @@ impl App {
             window,
             list: child(w!("LISTBOX"), w!("Adapters"), list, ID_ADAPTERS),
             general: GENERAL.map(button),
+            installable: Cell::new(!setup::is_installed_copy() && setup::installed().is_none()),
+            installing: Cell::new(false),
+            moving: Cell::new(false),
             actions: ACTIONS.map(button),
             notice_text: child(w!("STATIC"), w!(""), line, ID_NOTICE),
             pane: child(PANE_CLASS, w!("Details"), WS_VSCROLL, 0),
@@ -443,6 +481,10 @@ impl App {
         }
     }
 
+    fn shown_general(&self) -> &[HWND] {
+        &self.general[..if self.installable.get() { 3 } else { 2 }]
+    }
+
     fn layout(&self) {
         let s = |v| self.scale(v);
         let area = client(self.window);
@@ -452,10 +494,13 @@ impl App {
 
         let (side, edge) = (s(SIDE), s(16));
         let step = s(BUTTON + GAP);
-        let mut y = area.bottom - s(CREDIT) + s(GAP) - step * self.general.len() as i32;
+        let mut y = area.bottom - s(CREDIT) + s(GAP) - step * self.shown_general().len() as i32;
         place(self.list, 0, s(56), side - 1, y - s(12) - s(56));
-        for button in self.general {
-            place(button, edge, y, side - 2 * edge, s(BUTTON));
+        unsafe {
+            ShowWindow(self.general[2], if self.installable.get() { SW_SHOWNA } else { SW_HIDE })
+        };
+        for button in self.shown_general() {
+            place(*button, edge, y, side - 2 * edge, s(BUTTON));
             y += step;
         }
 
@@ -825,7 +870,9 @@ impl App {
             };
             unsafe { EnableWindow(button, usable as i32) };
         }
-        unsafe { EnableWindow(self.general[0], free as i32) };
+        for button in [self.general[0], self.general[2]] {
+            unsafe { EnableWindow(button, free as i32) };
+        }
         let power = if off { "&Turn on" } else { "&Turn off" };
         let running = self.connections.running();
         let several = if running { "Se&veral connections: on" } else { "Use se&veral connections" };
@@ -875,7 +922,7 @@ impl App {
                 Command::Reset(_) => format!("{name} is back to the default settings."),
                 _ => format!("The changes to {name} are applied."),
             };
-            self.start(command, success);
+            self.change(command, success);
         }
     }
 
@@ -915,13 +962,26 @@ impl App {
             self.adapters.borrow().iter().filter(|a| is_on(a)).cloned().collect();
         adapters.sort_by_key(|a| a.metric.unwrap_or(u32::MAX));
         if let Some(ids) = ask_order(self.window, adapters) {
-            self.start(Command::Order(ids), "The new adapter order is in use.".into());
+            self.change(Command::Order(ids), "The new adapter order is in use.".into());
         }
     }
 
-    /// Hands a command to the administrator copy of the app. That happens on
-    /// another thread, so this window stays alive during the Windows prompt.
-    fn start(&self, command: Command, success: String) {
+    fn install(&self) {
+        if let Some(args) = installer::ask_install(self.window) {
+            self.installing.set(true);
+            self.start(args, "Installed. Next time, open Netconf from the Start menu.".into());
+        }
+    }
+
+    fn change(&self, command: Command, success: String) {
+        self.installing.set(false);
+        let args = [helper::FLAG.to_string()].into_iter().chain(command.to_args()).collect();
+        self.start(args, success);
+    }
+
+    /// Starts the administrator copy of the app. That happens on another
+    /// thread, so this window stays alive during the Windows prompt.
+    fn start(&self, args: Vec<String>, success: String) {
         // The network can change while a dialog is open, but never run two.
         if self.busy() {
             return;
@@ -934,7 +994,7 @@ impl App {
                 PostMessageW(window as HWND, msg, wparam as WPARAM, lparam as LPARAM);
             };
             let started = || post(WM_HELPER_STARTED, 0, 0);
-            match helper::run_as_admin(window as HWND, &command, started) {
+            match helper::run_as_admin(window as HWND, &args, started) {
                 Ok(code) => post(WM_HELPER_DONE, code, 0),
                 Err(e) => post(WM_HELPER_DONE, NO_START, e.raw_os_error().unwrap_or(0)),
             }
@@ -944,6 +1004,15 @@ impl App {
     fn helper_done(&self, code: u32, error: i32) {
         self.reload(true);
         let success = self.success.take();
+        if self.installing.get() {
+            self.installable.set(code != KEPT);
+            if code == KEPT && !self.connections.running() {
+                self.moving.set(true);
+                unsafe { DestroyWindow(self.window) };
+                return;
+            }
+            self.installing.set(false);
+        }
         match code {
             KEPT => self.notify(Notice::Good, &success),
             UNDONE => self.notify(Notice::Plain, "Undone. Your old settings are back."),
@@ -959,6 +1028,9 @@ impl App {
             FAILED => self.notify(Notice::Bad, "The change didn't work."),
             _ => self.notify(Notice::Bad, "The change stopped before it was finished."),
         }
+        // The buttons on the left may have moved.
+        let all = RDW_INVALIDATE | RDW_ALLCHILDREN;
+        unsafe { RedrawWindow(self.window, null(), null_mut(), all) };
     }
 
     fn copy_details(&self) {

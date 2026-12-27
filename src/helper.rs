@@ -37,11 +37,11 @@ pub const REFUSED: u32 = 4;
 
 /// Starts the administrator copy and waits until it ends. This blocks, also
 /// while Windows asks for permission. `started` runs once it has that.
-pub fn run_as_admin(owner: HWND, command: &Command, started: impl FnOnce()) -> io::Result<u32> {
+pub fn run_as_admin(owner: HWND, args: &[String], started: impl FnOnce()) -> io::Result<u32> {
     let program = std::env::current_exe()?;
     let program = to_wide(&program.to_string_lossy());
-    let args: Vec<_> = command.to_args().iter().map(|a| quote(a)).collect();
-    let args = to_wide(&format!("{FLAG} {}", args.join(" ")));
+    let args: Vec<_> = args.iter().map(|a| quote(a)).collect();
+    let args = to_wide(&args.join(" "));
     unsafe {
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         let mut info = SHELLEXECUTEINFOW {

@@ -1,6 +1,6 @@
 # Netconf
 
-A very small Windows app to see and control your network adapters. One .exe, with no installer and no background service.
+A very small Windows app to see and control your network adapters. One .exe that can install itself, with no background service.
 
 Made by [Fadi Abi Khalil](https://github.com/Fadiabikhalil94).
 
@@ -9,6 +9,12 @@ Made by [Fadi Abi Khalil](https://github.com/Fadiabikhalil94).
 ## Download
 
 Get `netconf.exe` from the [latest release](https://github.com/Fadiabikhalil94/netconf/releases/latest). It needs 64-bit Windows 10 or 11. The file isn't signed, so Windows may warn about an unknown publisher. Choose "More info", then "Run anyway".
+
+The app works without installing it. To keep it, press **Install this app** at the bottom left:
+
+- It copies itself to Program Files and adds Netconf to the Start menu, and to the desktop if you like. After that you can delete the downloaded file.
+- To update, open a newer `netconf.exe`. It offers to replace the installed one.
+- To remove it, use the list of apps in the Windows settings. That also turns off **Use several connections** and puts your own proxy settings back. Your adapters keep the settings they have.
 
 ## What it does
 
@@ -24,12 +30,13 @@ Get `netconf.exe` from the [latest release](https://github.com/Fadiabikhalil94/n
 
 Looking needs no administrator rights. For each change Windows asks for them, and a window then shows every step. A change is undone after 20 seconds unless you choose to keep it, so a mistake can't leave you without a connection. Turning an adapter on and restarting one are the exceptions, because there is nothing to undo.
 
-Because the app can run as administrator, keep it in a folder of its own rather than among downloaded files.
+Because the app can run as administrator, it is safer to install it than to run it from among downloaded files. Only an administrator can change files in Program Files.
 
 ## Not tested yet
 
 These parts have only run in an emulator or in automated tests so far, so try them when a short loss of connection does no harm:
 
+- Installing, updating and removing the app as a whole. Creating a shortcut and deleting the program file did work on a real PC
 - Undoing a change on a real adapter
 - Setting the Windows proxy on a real PC, and putting the old setting back
 - Whether every changed setting survives a restart of the PC

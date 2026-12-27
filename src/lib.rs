@@ -11,6 +11,8 @@ mod adapters;
 #[cfg(windows)]
 pub mod apps;
 #[cfg(windows)]
+pub mod setup;
+#[cfg(windows)]
 pub mod system;
 #[cfg(windows)]
 pub mod winproxy;

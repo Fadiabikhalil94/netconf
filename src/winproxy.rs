@@ -213,24 +213,24 @@ fn forget() {
 }
 
 fn write_text(path: &str, name: &str, text: &str) -> io::Result<()> {
-    let text = to_wide(text);
-    write_value(path, name, REG_SZ, text.as_ptr().cast(), size_of_val(&text[..]))
+    write_value(HKEY_CURRENT_USER, path, name, REG_SZ, &to_wide(text))
 }
 
 fn write_u32(path: &str, name: &str, value: u32) -> io::Result<()> {
-    write_value(path, name, REG_DWORD, (&raw const value).cast(), 4)
+    write_value(HKEY_CURRENT_USER, path, name, REG_DWORD, &[value])
 }
 
-fn write_value(
+pub(crate) fn write_value<T>(
+    root: HKEY,
     path: &str,
     name: &str,
     kind: u32,
-    data: *const std::ffi::c_void,
-    size: usize,
+    data: &[T],
 ) -> io::Result<()> {
     let (path, name) = (to_wide(path), to_wide(name));
     let (path, name) = (path.as_ptr(), name.as_ptr());
-    match unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, path, name, kind, data, size as u32) } {
+    let size = size_of_val(data) as u32;
+    match unsafe { RegSetKeyValueW(root, path, name, kind, data.as_ptr().cast(), size) } {
         ERROR_SUCCESS => Ok(()),
         code => Err(io::Error::from_raw_os_error(code as i32)),
     }
