@@ -15,7 +15,9 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
-use crate::look::{Buffer, Painter, brush, draw_button, fonts, style_control, style_window, theme};
+use crate::look::{
+    Buffer, Painter, brush, draw_button, fonts, set_icon, style_control, style_window, theme,
+};
 
 pub const OK: u16 = IDOK as u16;
 pub const CANCEL: u16 = IDCANCEL as u16;
@@ -101,6 +103,8 @@ unsafe extern "system" fn procedure(
         match message {
             WM_INITDIALOG => {
                 style_window(window);
+                // For the taskbar, where a dialog without an owner shows up.
+                set_icon(window, dialog.dpi, false);
                 dialog.place(form);
                 form.init(&dialog);
             }

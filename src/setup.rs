@@ -6,11 +6,10 @@
 
 use std::ffi::c_void;
 use std::io;
-use std::mem::zeroed;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
@@ -112,19 +111,18 @@ pub fn install(desktop: bool) -> io::Result<()> {
     }
     if replaces && std::fs::remove_file(&old).is_err() {
         let old = to_wide(&old.to_string_lossy());
-        unsafe { MoveFileExW(old.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
+        unsafe { MoveFileExW(old.as_ptr(), null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
     }
 
     let [menu, on_desktop] = shortcuts()?;
-    let icon = icon();
-    create_shortcut(&menu, &program, &icon)?;
-    if desktop {
-        create_shortcut(&on_desktop, &program, &icon)?;
+    create_shortcut(&menu, &program)?;
+    if desktop || on_desktop.exists() {
+        create_shortcut(&on_desktop, &program)?;
     }
     let texts = [
         ("DisplayName", NAME.to_string()),
         ("Publisher", "Fadi Abi Khalil".into()),
-        ("DisplayIcon", format!("{},{}", icon.0, icon.1)),
+        ("DisplayIcon", program.display().to_string()),
         ("InstallLocation", home.display().to_string()),
         ("UninstallString", format!("\"{}\" {UNINSTALL_FLAG}", program.display())),
         ("URLInfoAbout", env!("CARGO_PKG_REPOSITORY").into()),
@@ -139,6 +137,8 @@ pub fn install(desktop: bool) -> io::Result<()> {
     for (name, text) in texts {
         write_value(HKEY_LOCAL_MACHINE, ENTRY, name, REG_SZ, &to_wide(&text))?;
     }
+    // Windows remembers icons, also that of the copy that was here before.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, null(), null()) };
     Ok(())
 }
 
@@ -203,15 +203,6 @@ fn delete_later(program: &Path) -> io::Result<()> {
         .map(|_| ())
 }
 
-/// The file and number of Windows' own network icon.
-fn icon() -> (String, i32) {
-    unsafe {
-        let mut info = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..zeroed() };
-        SHGetStockIconInfo(SIID_MYNETWORK, SHGSI_ICONLOCATION, &mut info);
-        (wide(info.szPath.as_ptr()), info.iIcon)
-    }
-}
-
 fn check(result: HRESULT) -> io::Result<()> {
     if result < 0 { Err(io::Error::from_raw_os_error(result)) } else { Ok(()) }
 }
@@ -233,31 +224,30 @@ impl Drop for Object {
     }
 }
 
-fn create_shortcut(file: &Path, program: &Path, icon: &(String, i32)) -> io::Result<()> {
+/// Without an icon of its own, a shortcut shows that of the program.
+fn create_shortcut(file: &Path, program: &Path) -> io::Result<()> {
     const SHELL_LINK: GUID = GUID::from_u128(0x00021401_0000_0000_c000_000000000046);
     const I_SHELL_LINK: GUID = GUID::from_u128(0x000214f9_0000_0000_c000_000000000046);
     const I_PERSIST_FILE: GUID = GUID::from_u128(0x0000010b_0000_0000_c000_000000000046);
     type This = *mut *const *const c_void;
     type QueryInterface = unsafe extern "system" fn(This, *const GUID, *mut This) -> HRESULT;
     type SetText = unsafe extern "system" fn(This, PCWSTR) -> HRESULT;
-    type SetTextAndNumber = unsafe extern "system" fn(This, PCWSTR, i32) -> HRESULT;
+    type Save = unsafe extern "system" fn(This, PCWSTR, i32) -> HRESULT;
 
     let text = |path: &Path| to_wide(&path.to_string_lossy());
     unsafe {
         // Harmless when this thread uses COM already.
-        CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
         let mut link: This = null_mut();
         let out = (&raw mut link).cast();
         check(CoCreateInstance(&SHELL_LINK, null_mut(), CLSCTX_INPROC_SERVER, &I_SHELL_LINK, out))?;
         let link = Object(link);
         let about = to_wide(env!("CARGO_PKG_DESCRIPTION"));
         check(link.method::<SetText>(7)(link.0, about.as_ptr()))?;
-        let picture = to_wide(&icon.0);
-        check(link.method::<SetTextAndNumber>(17)(link.0, picture.as_ptr(), icon.1))?;
         check(link.method::<SetText>(20)(link.0, text(program).as_ptr()))?;
         let mut target: This = null_mut();
         check(link.method::<QueryInterface>(0)(link.0, &I_PERSIST_FILE, &mut target))?;
         let target = Object(target);
-        check(target.method::<SetTextAndNumber>(6)(target.0, text(file).as_ptr(), 1))
+        check(target.method::<Save>(6)(target.0, text(file).as_ptr(), 1))
     }
 }

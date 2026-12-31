@@ -19,7 +19,6 @@ use windows_sys::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS,
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::{PCWSTR, w};
 
@@ -145,15 +144,10 @@ pub fn run(welcome: bool) {
             dwICC: ICC_STANDARD_CLASSES,
         });
 
-        // Windows' own network icon, so the .exe carries none.
-        let mut icon = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..zeroed() };
-        SHGetStockIconInfo(SIID_MYNETWORK, SHGSI_ICON, &mut icon);
-
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
-            hIcon: icon.hIcon,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             lpszClassName: CLASS,
             ..zeroed()
@@ -242,6 +236,7 @@ unsafe extern "system" fn window_proc(
             WM_DPICHANGED => {
                 let r = &*(lparam as *const RECT);
                 let (w, h) = (r.right - r.left, r.bottom - r.top);
+                with_app(App::set_style);
                 with_app(App::set_fonts);
                 SetWindowPos(window, null_mut(), r.left, r.top, w, h, SWP_NOZORDER);
                 with_app(App::layout);
@@ -455,6 +450,7 @@ impl App {
 
     fn set_style(&self) {
         style_window(self.window);
+        set_icon(self.window, self.dpi(), true);
         style_control(self.list);
         style_control(self.pane);
     }

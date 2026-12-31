@@ -7,6 +7,7 @@ fn main() {
         embed_manifest(new_manifest("Netconf")).expect("could not embed the manifest");
         // What Windows shows in the file's properties.
         winresource::WindowsResource::new()
+            .set_icon("assets/netconf.ico")
             .set("FileDescription", "Netconf")
             .set("ProductName", "Netconf")
             .set("CompanyName", "Fadi Abi Khalil")
@@ -16,4 +17,5 @@ fn main() {
             .expect("could not embed the file details");
     }
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/netconf.ico");
 }

@@ -36,7 +36,7 @@ Because the app can run as administrator, it is safer to install it than to run 
 
 These parts have only run in an emulator or in automated tests so far, so try them when a short loss of connection does no harm:
 
-- Installing, updating and removing the app as a whole. Creating a shortcut and deleting the program file did work on a real PC
+- Updating and removing the installed app as a whole. Installing it, and deleting the program file, did work on a real PC
 - Undoing a change on a real adapter
 - Setting the Windows proxy on a real PC, and putting the old setting back
 - Whether every changed setting survives a restart of the PC

@@ -2,6 +2,7 @@
 //! that Windows is set to.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 
@@ -10,12 +11,13 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::UI::Accessibility::*;
 use windows_sys::Win32::UI::Controls::*;
-use windows_sys::Win32::UI::HiDpi::SystemParametersInfoForDpi;
+use windows_sys::Win32::UI::HiDpi::{GetSystemMetricsForDpi, SystemParametersInfoForDpi};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use windows_sys::core::w;
+use windows_sys::core::{PCWSTR, w};
 
 pub type Color = COLORREF;
 
@@ -190,6 +192,27 @@ pub fn style_window(window: HWND) {
         let on = dark as i32;
         let attribute = DWMWA_USE_IMMERSIVE_DARK_MODE as u32;
         DwmSetWindowAttribute(window, attribute, (&raw const on).cast(), 4);
+    }
+}
+
+/// Gives a window the icon of the app, sharp at this scaling: the big one for
+/// the taskbar, and if asked for the small one for the title bar.
+pub fn set_icon(window: HWND, dpi: u32, title_bar: bool) {
+    thread_local! {
+        static LOADED: RefCell<HashMap<(u32, u32), HICON>> = RefCell::default();
+    }
+    let load = |kind| unsafe {
+        let metric = if kind == ICON_BIG { SM_CXICON } else { SM_CXSMICON };
+        let size = GetSystemMetricsForDpi(metric, dpi);
+        // The number that the build script gives the icon.
+        let name = 1 as PCWSTR;
+        LoadImageW(GetModuleHandleW(null()), name, IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+    };
+    let kinds = if title_bar { &[ICON_BIG, ICON_SMALL][..] } else { &[ICON_BIG] };
+    for &kind in kinds {
+        let icon =
+            LOADED.with_borrow_mut(|all| *all.entry((kind, dpi)).or_insert_with(|| load(kind)));
+        unsafe { SendMessageW(window, WM_SETICON, kind as usize, icon as isize) };
     }
 }
 
